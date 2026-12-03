@@ -8,9 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.floor
-import kotlin.math.min
 import kotlin.math.pow
 
 data class OfflineRewardDetails(
@@ -89,16 +90,27 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     private val _levelUpCelebration = MutableStateFlow<Int?>(null) // Contains level reached if just leveled up
     val levelUpCelebration = _levelUpCelebration.asStateFlow()
 
+    /**
+     * Serializes every read-modify-write of pet slots and stats. The 1-second tick and user
+     * actions each read all slots, suspend on Room I/O and write them back; without this lock
+     * a stale tick write could undo a feed/claim (e.g. revert a claimed pet to "exploring" so
+     * the reward can be claimed twice), and an action fired before the initial load finished
+     * could overwrite the saved balance with the in-memory defaults.
+     */
+    private val stateMutex = Mutex()
+
     init {
         viewModelScope.launch {
-            // Initialize database collections
-            repository.initializeIfNeeded()
+            stateMutex.withLock {
+                // Initialize database collections
+                repository.initializeIfNeeded()
 
-            // Fetch current stats from database
-            loadStatsFromDb()
+                // Fetch current stats from database
+                loadStatsFromDb()
 
-            // Calculate offline progression
-            calculateOfflineGains()
+                // Calculate offline progression
+                calculateOfflineGains()
+            }
 
             // Start standard game loop ticking every second
             startGameLoop()
@@ -138,12 +150,14 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
             var saveCounter = 0
             while (true) {
                 delay(1000L) // Wait 1 second
-                tickGame(1L) // Process 1 second of pet states
+                stateMutex.withLock {
+                    tickGame(1L) // Process 1 second of pet states
 
-                saveCounter++
-                if (saveCounter >= 5) {
-                    saveStatsToDb() // Auto save every 5 seconds
-                    saveCounter = 0
+                    saveCounter++
+                    if (saveCounter >= 5) {
+                        saveStatsToDb() // Auto save every 5 seconds
+                        saveCounter = 0
+                    }
                 }
             }
         }
@@ -152,7 +166,8 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun tickGame(deltaSeconds: Long) {
         val currentSlots = repository.getPetSlotsList()
         val now = System.currentTimeMillis()
-        val updatedSlots = currentSlots.map { slot ->
+        val updatedSlots = currentSlots.map { rawSlot ->
+            val slot = GardenRules.sanitizeExplorationEnd(rawSlot, now)
             if (slot.petTypeId == null) {
                 slot
             } else {
@@ -187,23 +202,23 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
 
     // Method to keep compile compatibility if other classes invoke 'tickGarden'
     suspend fun tickGarden(deltaSeconds: Long) {
-        tickGame(deltaSeconds)
+        stateMutex.withLock { tickGame(deltaSeconds) }
     }
 
     // --- Offline Time Calculation ---
     private suspend fun calculateOfflineGains() {
         val stats = repository.getStatsMap()
-        val lastVisit = stats["last_visit_time"]?.toLongOrNull() ?: System.currentTimeMillis()
-        val durationMillis = System.currentTimeMillis() - lastVisit
-        val durationSeconds = durationMillis / 1000
+        val now = System.currentTimeMillis()
+        val lastVisit = stats["last_visit_time"]?.toLongOrNull()
+        // 0 when the timestamp is missing or the wall clock moved backwards.
+        val durationSeconds = GardenRules.offlineElapsedSeconds(lastVisit, now)
 
-        if (durationSeconds < 10) return // Skip tiny intervals
+        if (lastVisit == null || durationSeconds < 10) return // Skip tiny intervals
 
         // Capped at 12 hours to prevent starving
-        val cappedSeconds = min(43200L, durationSeconds)
+        val cappedSeconds = GardenRules.cappedOfflineSeconds(durationSeconds)
 
-        val currentSlots = repository.getPetSlotsList()
-        val now = System.currentTimeMillis()
+        val currentSlots = repository.getPetSlotsList().map { GardenRules.sanitizeExplorationEnd(it, now) }
         val completedExploreItems = mutableListOf<String>()
         var sparksEarned = 0
 
@@ -294,145 +309,154 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
 
     // 1. Adopt Pet
     fun adoptPet(slotId: Int, petTypeId: Int, customName: String) = viewModelScope.launch {
-        val spec = GardenSpecs.getPetById(petTypeId) ?: return@launch
-        if (_dewCount.value < spec.adoptCost) return@launch // Insufficient funds
+        stateMutex.withLock {
+            val spec = GardenSpecs.getPetById(petTypeId) ?: return@launch
+            if (_dewCount.value < spec.adoptCost) return@launch // Insufficient funds
 
-        _dewCount.value -= spec.adoptCost
+            val currentSlots = repository.getPetSlotsList()
+            // Reject occupied/locked/unknown baskets (e.g. a double-tapped adopt button) before
+            // charging, so the cost is never deducted twice and an existing pet is never replaced.
+            if (!GardenRules.canAdoptInto(currentSlots.find { it.id == slotId }, isSlotUnlocked(slotId))) return@launch
 
-        val currentSlots = repository.getPetSlotsList()
-        val updatedSlots = currentSlots.map { slot ->
-            if (slot.id == slotId) {
-                PetSlotEntity(
-                    id = slotId,
-                    petTypeId = petTypeId,
-                    petName = customName.ifBlank { spec.name },
-                    growthPercent = 0.0f,
-                    hungerPercent = 1.0f,
-                    happinessPercent = 1.0f,
-                    level = 1,
-                    activityStatus = 0,
-                    activityEndTime = 0L,
-                    activityAreaId = null,
-                    lastUpdatedAt = System.currentTimeMillis()
-                )
-            } else {
-                slot
+            _dewCount.value -= spec.adoptCost
+            val updatedSlots = currentSlots.map { slot ->
+                if (slot.id == slotId) {
+                    PetSlotEntity(
+                        id = slotId,
+                        petTypeId = petTypeId,
+                        petName = customName.ifBlank { spec.name },
+                        growthPercent = 0.0f,
+                        hungerPercent = 1.0f,
+                        happinessPercent = 1.0f,
+                        level = 1,
+                        activityStatus = 0,
+                        activityEndTime = 0L,
+                        activityAreaId = null,
+                        lastUpdatedAt = System.currentTimeMillis()
+                    )
+                } else {
+                    slot
+                }
             }
-        }
-        repository.savePetSlots(updatedSlots)
+            repository.savePetSlots(updatedSlots)
 
-        // Mark pet kind as discovered in Pet Dex
-        repository.updatePetDex(petTypeId = petTypeId, unlocked = true, adoptCountIncrement = 1)
-        saveStatsToDb()
-        addKeeperXp(30)
+            // Mark pet kind as discovered in Pet Dex
+            repository.updatePetDex(petTypeId = petTypeId, unlocked = true, adoptCountIncrement = 1)
+            saveStatsToDb()
+            addKeeperXp(30)
+        }
     }
 
     // 2. Feed Pet
     fun feedPet(slotId: Int, foodTier: Int) = viewModelScope.launch {
-        val currentSlots = repository.getPetSlotsList()
-        val slot = currentSlots.find { it.id == slotId } ?: return@launch
-        if (slot.petTypeId == null || slot.activityStatus == 1) return@launch // Can't feed empty or exploring pet
+        stateMutex.withLock {
+            val currentSlots = repository.getPetSlotsList()
+            val slot = currentSlots.find { it.id == slotId } ?: return@launch
+            if (slot.petTypeId == null || slot.activityStatus == 1) return@launch // Can't feed empty or exploring pet
 
-        val spec = GardenSpecs.getPetById(slot.petTypeId) ?: return@launch
+            val spec = GardenSpecs.getPetById(slot.petTypeId) ?: return@launch
 
-        // Food types: 1 = Basic (Free), 2 = Premium Cookie (15 Sparks), 3 = Royal Honey/Cake (50 Sparks)
-        val foodCost = when (foodTier) {
-            1 -> 0
-            2 -> 15
-            3 -> 50
-            else -> 0
-        }
-
-        if (_dewCount.value < foodCost) return@launch // No sparks
-        _dewCount.value -= foodCost
-
-        // Calculate hunger and growth additions
-        val hungerAdd = when (foodTier) {
-            1 -> 0.3f
-            2 -> 0.6f
-            3 -> 1.0f
-            else -> 0.3f
-        }
-
-        // Base growth gained: preferred food gives +50% bonus!
-        val preferredMultiplier = if (foodTier == 3 || (foodTier == 2 && Math.random() < 0.6f)) 1.5f else 1.0f
-        val growthBase = when (foodTier) {
-            1 -> 0.12f
-            2 -> 0.28f
-            3 -> 0.60f
-            else -> 0.10f
-        }
-        val growthGained = growthBase * preferredMultiplier
-
-        var petLevel = slot.level
-        var nextGrowth = slot.growthPercent + growthGained
-        var leveledUp = false
-
-        if (nextGrowth >= 1.0f) {
-            leveledUp = true
-            nextGrowth -= 1.0f
-            petLevel++
-            addKeeperXp(50 + (petLevel * 15)) // Sparks and Keeper XP
-        }
-
-        // Trigger floating reward particle
-        addNewParticle(slotId, "🎂")
-
-        val updatedSlots = currentSlots.map { s ->
-            if (s.id == slotId) {
-                s.copy(
-                    hungerPercent = (s.hungerPercent + hungerAdd).coerceAtMost(1.0f),
-                    growthPercent = if (leveledUp) nextGrowth.coerceAtMost(0.99f) else nextGrowth.coerceAtMost(0.99f), // keep below 1.0f for display or trigger transition
-                    level = petLevel,
-                    lastUpdatedAt = System.currentTimeMillis()
-                )
-            } else {
-                s
+            // Food types: 1 = Basic (Free), 2 = Premium Cookie (15 Sparks), 3 = Royal Honey/Cake (50 Sparks)
+            val foodCost = when (foodTier) {
+                1 -> 0
+                2 -> 15
+                3 -> 50
+                else -> 0
             }
+
+            if (_dewCount.value < foodCost) return@launch // No sparks
+            _dewCount.value -= foodCost
+
+            // Calculate hunger and growth additions
+            val hungerAdd = when (foodTier) {
+                1 -> 0.3f
+                2 -> 0.6f
+                3 -> 1.0f
+                else -> 0.3f
+            }
+
+            // Base growth gained: preferred food gives +50% bonus!
+            val preferredMultiplier = if (foodTier == 3 || (foodTier == 2 && Math.random() < 0.6f)) 1.5f else 1.0f
+            val growthBase = when (foodTier) {
+                1 -> 0.12f
+                2 -> 0.28f
+                3 -> 0.60f
+                else -> 0.10f
+            }
+            val growthGained = growthBase * preferredMultiplier
+
+            var petLevel = slot.level
+            var nextGrowth = slot.growthPercent + growthGained
+            var leveledUp = false
+
+            if (nextGrowth >= 1.0f) {
+                leveledUp = true
+                nextGrowth -= 1.0f
+                petLevel++
+                addKeeperXp(50 + (petLevel * 15)) // Sparks and Keeper XP
+            }
+
+            // Trigger floating reward particle
+            addNewParticle(slotId, "🎂")
+
+            val updatedSlots = currentSlots.map { s ->
+                if (s.id == slotId) {
+                    s.copy(
+                        hungerPercent = (s.hungerPercent + hungerAdd).coerceAtMost(1.0f),
+                        growthPercent = if (leveledUp) nextGrowth.coerceAtMost(0.99f) else nextGrowth.coerceAtMost(0.99f), // keep below 1.0f for display or trigger transition
+                        level = petLevel,
+                        lastUpdatedAt = System.currentTimeMillis()
+                    )
+                } else {
+                    s
+                }
+            }
+            repository.savePetSlots(updatedSlots)
+            saveStatsToDb()
         }
-        repository.savePetSlots(updatedSlots)
-        saveStatsToDb()
     }
 
     // 3. Play with Pet (Increases happiness, gives light growth boost)
     fun playWithPet(slotId: Int) = viewModelScope.launch {
-        val currentSlots = repository.getPetSlotsList()
-        val slot = currentSlots.find { it.id == slotId } ?: return@launch
-        if (slot.petTypeId == null || slot.activityStatus == 1) return@launch
+        stateMutex.withLock {
+            val currentSlots = repository.getPetSlotsList()
+            val slot = currentSlots.find { it.id == slotId } ?: return@launch
+            if (slot.petTypeId == null || slot.activityStatus == 1) return@launch
 
-        val happyAdd = 0.3f + (_toyLevel.value - 1) * 0.05f
-        val growthAdd = 0.04f + (_toyLevel.value - 1) * 0.01f
+            val happyAdd = 0.3f + (_toyLevel.value - 1) * 0.05f
+            val growthAdd = 0.04f + (_toyLevel.value - 1) * 0.01f
 
-        var petLevel = slot.level
-        var nextGrowth = slot.growthPercent + growthAdd
-        var leveledUp = false
+            var petLevel = slot.level
+            var nextGrowth = slot.growthPercent + growthAdd
+            var leveledUp = false
 
-        if (nextGrowth >= 1.0f) {
-            leveledUp = true
-            nextGrowth -= 1.0f
-            petLevel++
-            addKeeperXp(50)
-        }
-
-        // Random fun playing emoticon particle
-        val playEmojis = listOf("❤️", "🐾", "🎾", "✨", "🎵", "😻", "🌟")
-        addNewParticle(slotId, playEmojis.random())
-
-        val updatedSlots = currentSlots.map { s ->
-            if (s.id == slotId) {
-                s.copy(
-                    happinessPercent = (s.happinessPercent + happyAdd).coerceAtMost(1.0f),
-                    growthPercent = nextGrowth.coerceAtMost(0.99f),
-                    level = petLevel,
-                    lastUpdatedAt = System.currentTimeMillis()
-                )
-            } else {
-                s
+            if (nextGrowth >= 1.0f) {
+                leveledUp = true
+                nextGrowth -= 1.0f
+                petLevel++
+                addKeeperXp(50)
             }
+
+            // Random fun playing emoticon particle
+            val playEmojis = listOf("❤️", "🐾", "🎾", "✨", "🎵", "😻", "🌟")
+            addNewParticle(slotId, playEmojis.random())
+
+            val updatedSlots = currentSlots.map { s ->
+                if (s.id == slotId) {
+                    s.copy(
+                        happinessPercent = (s.happinessPercent + happyAdd).coerceAtMost(1.0f),
+                        growthPercent = nextGrowth.coerceAtMost(0.99f),
+                        level = petLevel,
+                        lastUpdatedAt = System.currentTimeMillis()
+                    )
+                } else {
+                    s
+                }
+            }
+            repository.savePetSlots(updatedSlots)
+            addKeeperXp(8)
+            saveStatsToDb()
         }
-        repository.savePetSlots(updatedSlots)
-        addKeeperXp(8)
-        saveStatsToDb()
     }
 
     private fun addNewParticle(slotId: Int, emoji: String) {
@@ -453,89 +477,93 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
 
     // 4. Send Pet On Adventure
     fun sendPetOnAdventure(slotId: Int, areaId: Int) = viewModelScope.launch {
-        val currentSlots = repository.getPetSlotsList()
-        val slot = currentSlots.find { it.id == slotId } ?: return@launch
-        if (slot.petTypeId == null || slot.activityStatus != 0) return@launch // Pet must be idle
+        stateMutex.withLock {
+            val currentSlots = repository.getPetSlotsList()
+            val slot = currentSlots.find { it.id == slotId } ?: return@launch
+            if (slot.petTypeId == null || slot.activityStatus != 0) return@launch // Pet must be idle
 
-        val areaSpec = GardenSpecs.getAreaById(areaId) ?: return@launch
-        if (_gardenLevel.value < areaSpec.requiredLevel) return@launch // Requirements not met
+            val areaSpec = GardenSpecs.getAreaById(areaId) ?: return@launch
+            if (_gardenLevel.value < areaSpec.requiredLevel) return@launch // Requirements not met
 
-        val now = System.currentTimeMillis()
-        val endTime = now + (areaSpec.explorationSeconds * 1000L)
+            val now = System.currentTimeMillis()
+            val endTime = now + (areaSpec.explorationSeconds * 1000L)
 
-        val updatedSlots = currentSlots.map { s ->
-            if (s.id == slotId) {
-                s.copy(
-                    activityStatus = 1, // Exploring
-                    activityEndTime = endTime,
-                    activityAreaId = areaId,
-                    lastUpdatedAt = now
-                )
-            } else {
-                s
+            val updatedSlots = currentSlots.map { s ->
+                if (s.id == slotId) {
+                    s.copy(
+                        activityStatus = 1, // Exploring
+                        activityEndTime = endTime,
+                        activityAreaId = areaId,
+                        lastUpdatedAt = now
+                    )
+                } else {
+                    s
+                }
             }
+            repository.savePetSlots(updatedSlots)
+            saveStatsToDb()
         }
-        repository.savePetSlots(updatedSlots)
-        saveStatsToDb()
     }
 
     // 5. Claim Adventure Rewards
     fun claimAdventureRewards(slotId: Int) = viewModelScope.launch {
-        val currentSlots = repository.getPetSlotsList()
-        val slot = currentSlots.find { it.id == slotId } ?: return@launch
-        if (slot.petTypeId == null || slot.activityStatus != 1) return@launch
+        stateMutex.withLock {
+            val currentSlots = repository.getPetSlotsList()
+            val slot = currentSlots.find { it.id == slotId } ?: return@launch
+            if (slot.petTypeId == null || slot.activityStatus != 1) return@launch
 
-        val now = System.currentTimeMillis()
-        if (now < slot.activityEndTime) return@launch // Not finished yet
+            val now = System.currentTimeMillis()
+            if (now < slot.activityEndTime) return@launch // Not finished yet
 
-        val petSpec = GardenSpecs.getPetById(slot.petTypeId) ?: return@launch
-        val areaId = slot.activityAreaId ?: 1
-        val areaSpec = GardenSpecs.getAreaById(areaId) ?: GardenSpecs.areas[0]
+            val petSpec = GardenSpecs.getPetById(slot.petTypeId) ?: return@launch
+            val areaId = slot.activityAreaId ?: 1
+            val areaSpec = GardenSpecs.getAreaById(areaId) ?: GardenSpecs.areas[0]
 
-        // Find relevant collection items belonging to this area or general pool items
-        val potentialItems = GardenSpecs.collectionItems.filter { it.sourceAreaName.contains(areaSpec.emoji) || it.sourceAreaName.contains(areaSpec.name.substringBefore(" ")) || Math.random() < 0.4 }
-        val foundItem = if (potentialItems.isNotEmpty()) potentialItems.random() else GardenSpecs.collectionItems.random()
+            // Find relevant collection items belonging to this area or general pool items
+            val potentialItems = GardenSpecs.collectionItems.filter { it.sourceAreaName.contains(areaSpec.emoji) || it.sourceAreaName.contains(areaSpec.name.substringBefore(" ")) || Math.random() < 0.4 }
+            val foundItem = if (potentialItems.isNotEmpty()) potentialItems.random() else GardenSpecs.collectionItems.random()
 
-        // 1. Save discovered collection item in DB
-        repository.addCollectionItem(foundItem.id)
+            // 1. Save discovered collection item in DB
+            repository.addCollectionItem(foundItem.id)
 
-        // 2. Award Spark currency
-        val rewardSparks = 25 + (areaId * 15) + (Math.random() * 15).toInt()
-        _dewCount.value += rewardSparks
+            // 2. Award Spark currency
+            val rewardSparks = 25 + (areaId * 15) + (Math.random() * 15).toInt()
+            _dewCount.value += rewardSparks
 
-        // 3. Award Keeper XP
-        val rewardXp = 20 + (areaId * 10)
-        addKeeperXp(rewardXp)
+            // 3. Award Keeper XP
+            val rewardXp = 20 + (areaId * 10)
+            addKeeperXp(rewardXp)
 
-        // 4. Trigger celebratory full-screen chest dialog reveal!
-        _adventureCompletedReveal.value = AdventureCompletedReveal(
-            petName = slot.petName,
-            petEmoji = petSpec.emoji,
-            areaName = areaSpec.name.substringBefore(" ("),
-            itemId = foundItem.id,
-            itemName = foundItem.name,
-            itemEmoji = foundItem.emoji,
-            itemRarity = foundItem.rarity,
-            itemLore = foundItem.lore,
-            sparksReward = rewardSparks,
-            keeperXpReward = rewardXp
-        )
+            // 4. Trigger celebratory full-screen chest dialog reveal!
+            _adventureCompletedReveal.value = AdventureCompletedReveal(
+                petName = slot.petName,
+                petEmoji = petSpec.emoji,
+                areaName = areaSpec.name.substringBefore(" ("),
+                itemId = foundItem.id,
+                itemName = foundItem.name,
+                itemEmoji = foundItem.emoji,
+                itemRarity = foundItem.rarity,
+                itemLore = foundItem.lore,
+                sparksReward = rewardSparks,
+                keeperXpReward = rewardXp
+            )
 
-        // Reset the pet slot back to idle
-        val updatedSlots = currentSlots.map { s ->
-            if (s.id == slotId) {
-                s.copy(
-                    activityStatus = 0,
-                    activityEndTime = 0L,
-                    activityAreaId = null,
-                    lastUpdatedAt = now
-                )
-            } else {
-                s
+            // Reset the pet slot back to idle
+            val updatedSlots = currentSlots.map { s ->
+                if (s.id == slotId) {
+                    s.copy(
+                        activityStatus = 0,
+                        activityEndTime = 0L,
+                        activityAreaId = null,
+                        lastUpdatedAt = now
+                    )
+                } else {
+                    s
+                }
             }
+            repository.savePetSlots(updatedSlots)
+            saveStatsToDb()
         }
-        repository.savePetSlots(updatedSlots)
-        saveStatsToDb()
     }
 
     private fun addKeeperXp(xpGained: Int) {
@@ -598,18 +626,20 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun unlockSlotBySparks(slotId: Int) = viewModelScope.launch {
-        if (isSlotUnlocked(slotId)) return@launch
+        stateMutex.withLock {
+            if (isSlotUnlocked(slotId)) return@launch
 
-        val price = getBasketSlotUnlockPrice(slotId)
-        if (_dewCount.value < price) return@launch
+            val price = getBasketSlotUnlockPrice(slotId)
+            if (_dewCount.value < price) return@launch
 
-        _dewCount.value -= price
-        when (slotId) {
-            3 -> _slotUnlocked3.value = true
-            4 -> _slotUnlocked4.value = true
-            5 -> _slotUnlocked5.value = true
+            _dewCount.value -= price
+            when (slotId) {
+                3 -> _slotUnlocked3.value = true
+                4 -> _slotUnlocked4.value = true
+                5 -> _slotUnlocked5.value = true
+            }
+            saveStatsToDb()
         }
-        saveStatsToDb()
     }
 
     // 6. Treat Upgrade
@@ -619,12 +649,14 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun upgradeToy() = viewModelScope.launch {
-        val cl = _toyLevel.value
-        val cost = getUpgradeCost(cl)
-        if (cl < 5 && _dewCount.value >= cost) {
-            _dewCount.value -= cost
-            _toyLevel.value = cl + 1
-            saveStatsToDb()
+        stateMutex.withLock {
+            val cl = _toyLevel.value
+            val cost = getUpgradeCost(cl)
+            if (cl < 5 && _dewCount.value >= cost) {
+                _dewCount.value -= cost
+                _toyLevel.value = cl + 1
+                saveStatsToDb()
+            }
         }
     }
 
@@ -636,7 +668,9 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun claimFreeSparks() = viewModelScope.launch {
-        _dewCount.value += 200
-        saveStatsToDb()
+        stateMutex.withLock {
+            _dewCount.value += 200
+            saveStatsToDb()
+        }
     }
 }
