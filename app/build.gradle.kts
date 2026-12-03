@@ -138,7 +138,11 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      signingConfig = signingConfigs.getByName("debugConfig")
+      // debug.keystore is gitignored (local-only shared debug key). On machines without it
+      // (CI, fresh clones) keep AGP's default debug signing instead of failing the build.
+      if (file("${rootDir}/debug.keystore").isFile) {
+        signingConfig = signingConfigs.getByName("debugConfig")
+      }
     }
   }
   compileOptions {

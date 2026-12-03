@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -59,7 +60,7 @@ fun GardenGameScreen(
     viewModel: GardenViewModel,
     modifier: Modifier = Modifier
 ) {
-    var activeTab by remember { mutableStateOf(GameTab.GARDEN) }
+    var activeTab by rememberSaveable { mutableStateOf(GameTab.GARDEN) }
     var activeWeather by remember { mutableStateOf(Weather.SUNNY) }
 
     // Observers from ViewModel
@@ -74,9 +75,9 @@ fun GardenGameScreen(
     val adventureCompletedReveal by viewModel.adventureCompletedReveal.collectAsStateWithLifecycle()
     val levelUpCelebration by viewModel.levelUpCelebration.collectAsStateWithLifecycle()
 
-    var showAdoptSlotId by remember { mutableStateOf<Int?>(null) }
-    var showAdventureSlotId by remember { mutableStateOf<Int?>(null) }
-    var showInteractionSlotId by remember { mutableStateOf<Int?>(null) }
+    var showAdoptSlotId by rememberSaveable { mutableStateOf<Int?>(null) }
+    var showAdventureSlotId by rememberSaveable { mutableStateOf<Int?>(null) }
+    var showInteractionSlotId by rememberSaveable { mutableStateOf<Int?>(null) }
 
     val weatherBrush = activeWeather.brush
 
@@ -2011,8 +2012,8 @@ fun AdoptPetSelectorDialog(
     onDismiss: () -> Unit,
     onAdopt: (petTypeId: Int, name: String) -> Unit
 ) {
-    var selectedPetId by remember { mutableStateOf(1) }
-    var petCustomName by remember { mutableStateOf("") }
+    var selectedPetId by rememberSaveable { mutableStateOf(1) }
+    var petCustomName by rememberSaveable { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = { onDismiss() },
